@@ -1,0 +1,10 @@
+[Unit]
+Description=Check bibliotheekmb.nl reservations and notify on changes
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/bibliotheekmb/browsers
+Environment=BIB_CREDENTIALS=/etc/bibliotheekmb/credentials
+ExecStart=/opt/bibliotheekmb/.venv/bin/python /opt/bibliotheekmb/bin/bibliotheekmb --json /var/lib/homelab-bot/bibliotheek.json --notify --quiet
+TimeoutStartSec=180

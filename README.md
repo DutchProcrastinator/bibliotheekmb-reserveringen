@@ -23,7 +23,9 @@ Env: `BIB_BRANCH` (default `5016`, Loon op Zand), `BIB_CREDENTIALS` (credentials
 
 JSON: `{updated, total, ready, items:[{title, author, status, status_code, ready, queue_position, pickup, placed, number, paused}]}`; ready items sort first.
 
-## homelab-bot
-Run it from a timer on the LXC with `--json /var/lib/bibliotheekmb/reserveringen.json --quiet`, then add a `services/bibliotheek.sh` that cats that file. Not set up yet.
+## Hourly check with Telegram alerts (homelab-bot LXC)
+`--notify` compares the fresh result with the previous `--json` file and sends a Telegram message (token/chat from `/etc/homelab-bot/bot.env`) on: new reservation, ready for pickup, status change, queue position change, reservation gone. First run only sets the baseline. After 3 failed runs in a row it warns once.
+
+`bin/deploy` installs it on the LXC (`/opt/bibliotheekmb`, own venv + Chromium, credentials in `/etc/bibliotheekmb/credentials`, `bibliotheekmb.timer` hourly). The state file `/var/lib/homelab-bot/bibliotheek.json` is read by homelab-bot (`services/bibliotheek.sh`, `/bibliotheek`).
 
 License: GPL-3.0-or-later.

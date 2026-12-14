@@ -4,7 +4,7 @@
 Logs in with a headless browser (Playwright) and reads the hold list the site
 itself loads. Credentials: ~/.config/bibliotheekmb/credentials (BIB_USER, BIB_PASS).
 """
-import argparse, json, os, sys, tempfile
+import argparse, json, os, sys, tempfile, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
 CRED = os.path.expanduser(os.environ.get("BIB_CREDENTIALS", "~/.config/bibliotheekmb/credentials"))
@@ -74,17 +74,80 @@ def render(d):
     return "\n".join(out)
 
 
+def diff(old, new):
+    """Human-readable changes between two normalized snapshots."""
+    o = {x["number"]: x for x in old["items"]}
+    n = {x["number"]: x for x in new["items"]}
+    msgs = []
+    for k, x in n.items():
+        if k not in o:
+            msgs.append(f"Nieuw: {x['title']} ({x['status']}, plek {x['queue_position']})")
+        elif x["ready"] and not o[k]["ready"]:
+            msgs.append(f"\U0001F4DA Klaar om af te halen in {x['pickup']}: {x['title']}")
+        elif x["status_code"] != o[k]["status_code"]:
+            msgs.append(f"Status gewijzigd: {x['title']}: {o[k]['status']} -> {x['status']}")
+        elif x["queue_position"] != o[k]["queue_position"]:
+            msgs.append(f"Plek in de rij: {x['title']}: {o[k]['queue_position']} -> {x['queue_position']}")
+    for k, x in o.items():
+        if k not in n:
+            msgs.append(f"Verdwenen (opgehaald, geannuleerd of vervallen): {x['title']}")
+    return msgs
+
+
+def telegram(text):
+    env_file = os.environ.get("BIB_BOT_ENV", "/etc/homelab-bot/bot.env")
+    env = dict(l.strip().split("=", 1) for l in open(env_file) if "=" in l and not l.startswith("#"))
+    data = urllib.parse.urlencode({"chat_id": env["CHAT_ID"].strip("'\""), "text": text}).encode()
+    urllib.request.urlopen(f"https://api.telegram.org/bot{env['BOT_TOKEN'].strip(chr(39)+chr(34))}/sendMessage", data, timeout=30).read()
+
+
+def load(path):
+    try: return json.load(open(path))
+    except (OSError, ValueError): return None
+
+
+def notify_run(path, fails_before_alert=3):
+    """Fetch, compare with the JSON at `path`, message Telegram on changes, then update `path`.
+    The first run only sets the baseline. Persistent fetch failures are reported once."""
+    old = load(path) or {}
+    fail_file = path + ".fails"
+    try:
+        new = normalize(fetch())
+    except BaseException as e:  # sys.exit() from fetch() included
+        n = int(load(fail_file) or 0) + 1
+        json.dump(n, open(fail_file, "w"))
+        if n == fails_before_alert:
+            telegram(f"\u26a0\ufe0f Bibliotheek-check mislukt ({n}x achter elkaar): {e}")
+        raise
+    if os.path.exists(fail_file):
+        if int(load(fail_file) or 0) >= fails_before_alert: telegram("Bibliotheek-check werkt weer.")
+        os.remove(fail_file)
+    if old.get("items") is not None:
+        msgs = diff(old, new)
+        if msgs: telegram("Bibliotheek reserveringen:\n" + "\n".join(msgs))
+    write_json(path, new)
+    return new
+
+
+def write_json(path, d):
+    path = os.path.expanduser(path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+    with os.fdopen(fd, "w") as f: json.dump(d, f, indent=2, ensure_ascii=False)
+    os.chmod(tmp, 0o644); os.replace(tmp, path)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--json", metavar="PATH", help="also write the result as JSON to PATH (atomic); for homelab-bot")
     ap.add_argument("--quiet", action="store_true", help="no text output (use with --json)")
+    ap.add_argument("--notify", action="store_true", help="compare with the --json file and message Telegram (BOT_TOKEN/CHAT_ID from BIB_BOT_ENV, default /etc/homelab-bot/bot.env) on changes; needs --json")
     a = ap.parse_args()
-    d = normalize(fetch())
-    if a.json:
-        path = os.path.expanduser(a.json)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
-        with os.fdopen(fd, "w") as f: json.dump(d, f, indent=2, ensure_ascii=False)
-        os.chmod(tmp, 0o644); os.replace(tmp, path)
+    if a.notify:
+        if not a.json: ap.error("--notify needs --json PATH (the previous state)")
+        d = notify_run(os.path.expanduser(a.json))
+    else:
+        d = normalize(fetch())
+        if a.json: write_json(a.json, d)
     if not a.quiet: print(render(d))
 
 

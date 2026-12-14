@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Copy to the LXC (/opt/bibliotheekmb), set up venv + Chromium once, install the hourly timer.
+# Credentials must exist at /etc/bibliotheekmb/credentials on the LXC (chmod 600).
+set -euo pipefail
+host="${HOMELAB_HOST:-root@192.168.0.42}"
+here="$(cd "$(dirname "$0")/.." && pwd)"
+ssh "$host" 'mkdir -p /opt/bibliotheekmb /etc/bibliotheekmb'
+rsync -a --delete --exclude .git --exclude .venv "$here"/bin "$here"/systemd "$host:/opt/bibliotheekmb/"
+ssh "$host" 'set -e; cd /opt/bibliotheekmb
+[ -d .venv ] || python3 -m venv .venv
+.venv/bin/pip -q install playwright
+export PLAYWRIGHT_BROWSERS_PATH=/opt/bibliotheekmb/browsers
+[ -d browsers ] || .venv/bin/playwright install --with-deps chromium
+cp systemd/bibliotheekmb.* /etc/systemd/system/; systemctl daemon-reload
+[ -f /etc/bibliotheekmb/credentials ] && systemctl enable --now bibliotheekmb.timer || echo "no credentials yet: timer not enabled"'
