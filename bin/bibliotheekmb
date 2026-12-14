@@ -227,13 +227,19 @@ def cmd_verleng(a):
 PERSPECTIVE = {"vestiging": 359, "alle": 360, "nederland": 361}  # in this branch / all branches / all of NL
 
 
-def search(api, term, scope="subject", limit=10, bereik="alle"):
+def search(api, term, scope="subject", limit=10, bereik="alle", woord=False):
     limit = max(1, min(limit, 50))  # API maximum
-    q = f"/restapi/branch/{BRANCH}/perspective/{PERSPECTIVE[bereik]}/titlesummary?returnType=default&term={urllib.parse.quote_plus(term)}&offset=0&searchScope={scope}&filterAvailableTitles=false&limit={limit}&sort={urllib.parse.quote_plus('245 desc')}"  # 245 = acquisition date
+    api_scope = "anything" if scope == "genre" else scope  # the site has no genre search: free text, filtered on the genre field below
+    q = f"/restapi/branch/{BRANCH}/perspective/{PERSPECTIVE[bereik]}/titlesummary?returnType=default&term={urllib.parse.quote_plus(term)}&offset=0&searchScope={api_scope}&filterAvailableTitles=false&limit={limit}&sort={urllib.parse.quote_plus('245 desc')}"  # 245 = acquisition date
     d = api(q)
     if not d.get("total") and scope == "subject":  # no such subject heading: fall back to free text
         d = api(q.replace("searchScope=subject", "searchScope=anything"))
     items = d.get("items", [])
+    if scope == "genre":
+        items = [i for i in items if any(term.lower() in (g.get("description") or "").lower() for g in i.get("genre", []))]
+    if woord:  # whole word only (case-sensitive for ALL-CAPS terms like AI), in title, summary or subject
+        rx = re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)", 0 if term.isupper() else re.I)
+        items = [i for i in items if rx.search(" ".join(str(i.get(k) or "") for k in ("title", "subtitle", "contents")) + " " + str((i.get("subjectPim") or {}).get("description")))]
     av = {}
     if items:
         for t in api(f"/restapi/branch/{BRANCH}/titleavailability/{','.join(i['id'] for i in items)}?clientType=PUBLIC") or []:
@@ -244,12 +250,13 @@ def search(api, term, scope="subject", limit=10, bereik="alle"):
         res.append({"id": i["id"], "title": i.get("title"), "author": (i.get("author") or {}).get("description") or "onbekend",
                     "year": i.get("publicationYear"), "type": (i.get("media") or {}).get("description"),
                     "available": any(x.get("status") == "AVAILABLE" for x in t.get("availability", [])),
-                    "reservable": bool(t.get("holdAllowed"))})
+                    "reservable": bool(t.get("holdAllowed")),
+                    "genre": ", ".join(g.get("description", "") for g in i.get("genre", []))})
     return d.get("total", 0), res
 
 
 def render_books(books):
-    return "\n".join(f"- {b['title']} ({b['author']}, {b['year']}, {b['type']}): {'hier aanwezig' if b['available'] else 'hier niet aanwezig'}  [id {b['id']}]" for b in books)
+    return "\n".join(f"- {b['title']} ({b['author']}, {b['year']}, {b['genre'] + ', ' if b.get('genre') else ''}{b['type']}): {'hier aanwezig' if b['available'] else 'hier niet aanwezig'}  [id {b['id']}]" for b in books)
 
 
 def only_books(res, kind):
@@ -258,7 +265,7 @@ def only_books(res, kind):
 
 def cmd_zoek(a):
     with session(login=False) as api:
-        total, res = search(api, a.term, a.scope, a.limit * 3 if a.type != "alles" else a.limit, a.bereik)
+        total, res = search(api, a.term, a.scope, 50 if (a.scope == "genre" or a.woord) else (a.limit * 3 if a.type != "alles" else a.limit), a.bereik, a.woord)
     res = only_books(res, a.type)[:a.limit]
     print(f"{total} resultaten voor '{a.term}' ({a.scope}); toon {len(res)}, nieuwste aanwinst eerst ({a.bereik}):")
     print(render_books(res) or "(niets gevonden)")
@@ -278,16 +285,16 @@ def save_interests(d):
 def cmd_interesse(a):
     d = load_interests()
     if a.action == "lijst":
-        print("\n".join(f"- {t['term']} ({t['scope']})" for t in d["topics"]) or "Geen interesses. Voeg toe: interesse toevoegen \"AI\"")
+        print("\n".join(f"- {t['term']} ({t['scope']}{', hele woord' if t.get('woord') else ''})" for t in d["topics"]) or "Geen interesses. Voeg toe: interesse toevoegen \"AI\"")
     elif a.action == "verwijder":
         d["topics"] = [t for t in d["topics"] if t["term"].lower() != a.term.lower()]; d["seen"].pop(a.term, None)
         save_interests(d); print("Verwijderd.")
     elif a.action == "toevoegen":
         if any(t["term"].lower() == a.term.lower() for t in d["topics"]): sys.exit("Staat er al in.")
         with session(login=False) as api:
-            total, res = search(api, a.term, a.scope, 50, a.bereik)
+            total, res = search(api, a.term, a.scope, 50, a.bereik, a.woord)
         res = only_books(res, a.type)
-        d["topics"].append({"term": a.term, "scope": a.scope, "type": a.type, "bereik": a.bereik}); d["seen"][a.term] = [b["id"] for b in res]
+        d["topics"].append({"term": a.term, "scope": a.scope, "type": a.type, "bereik": a.bereik, "woord": a.woord}); d["seen"][a.term] = [b["id"] for b in res]
         save_interests(d)
         print(f"Interesse '{a.term}' toegevoegd ({total} resultaten, {len(res)} boeken nu als bekend gemarkeerd). Nieuwste nu:")
         print(render_books(res[:5]))
@@ -296,7 +303,7 @@ def cmd_interesse(a):
         lines = []
         with session(login=False) as api:
             for t in d["topics"]:
-                total, res = search(api, t["term"], t["scope"], 50, t.get("bereik", "alle"))
+                total, res = search(api, t["term"], t["scope"], 50, t.get("bereik", "alle"), t.get("woord", False))
                 res = only_books(res, t.get("type", "Boek"))
                 seen = set(d["seen"].get(t["term"], []))
                 new = [b for b in res if b["id"] not in seen]
@@ -335,13 +342,14 @@ def main():
     v.add_argument("--all", action="store_true", help="renew every renewable title")
     v.add_argument("--dry-run", action="store_true")
     z = sub.add_parser("zoek", help="search the catalogue, newest first")
-    z.add_argument("term"); z.add_argument("--scope", default="subject", choices=["subject", "anything", "title", "author"])
+    z.add_argument("term"); z.add_argument("--scope", default="subject", choices=["subject", "anything", "title", "author", "genre"])
+    z.add_argument("--woord", action="store_true", help="only titles where the term appears as a whole word (e.g. AI, not Ai Weiwei)")
     z.add_argument("--bereik", default="alle", choices=list(PERSPECTIVE), help="vestiging (Loon op Zand), alle (all branches, default), nederland")
     z.add_argument("--limit", type=int, default=10); z.add_argument("--type", default="Boek", help="Boek (default), alles, or another media name")
     i = sub.add_parser("interesse", help="topics you follow; shows new titles since last check")
     i.add_argument("action", nargs="?", default="check", choices=["check", "toevoegen", "lijst", "verwijder"])
-    i.add_argument("term", nargs="?"); i.add_argument("--scope", default="subject", choices=["subject", "anything", "title", "author"])
-    i.add_argument("--type", default="Boek"); i.add_argument("--bereik", default="alle", choices=list(PERSPECTIVE)); i.add_argument("--notify", action="store_true", help="message Telegram when there are new titles"); i.add_argument("--quiet", action="store_true")
+    i.add_argument("term", nargs="?"); i.add_argument("--scope", default="subject", choices=["subject", "anything", "title", "author", "genre"])
+    i.add_argument("--type", default="Boek"); i.add_argument("--bereik", default="alle", choices=list(PERSPECTIVE)); i.add_argument("--woord", action="store_true"); i.add_argument("--notify", action="store_true", help="message Telegram when there are new titles"); i.add_argument("--quiet", action="store_true")
     argv = sys.argv[1:]
     if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")): argv = ["reserveringen"] + argv  # backwards compatible
     a = ap.parse_args(argv)

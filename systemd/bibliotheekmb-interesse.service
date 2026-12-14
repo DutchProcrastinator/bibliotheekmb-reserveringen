@@ -1,0 +1,9 @@
+[Unit]
+Description=Check bibliotheekmb.nl for new titles on followed topics and notify
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/bibliotheekmb/browsers
+ExecStart=/opt/bibliotheekmb/.venv/bin/python /opt/bibliotheekmb/bin/bibliotheekmb interesse --notify --quiet
+TimeoutStartSec=180
