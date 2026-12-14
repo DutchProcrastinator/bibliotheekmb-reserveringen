@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Show the status of your reservations on bibliotheekmb.nl (Wise OPAC).
+"""bibliotheekmb.nl (Wise OPAC) from the command line.
 
-Logs in with a headless browser (Playwright) and reads the hold list the site
-itself loads. Credentials: ~/.config/bibliotheekmb/credentials (BIB_USER, BIB_PASS).
+Commands: reserveringen (default), thuis, verleng, zoek, interesse.
+A headless browser (Playwright) logs in and calls the same JSON API the site uses.
+Credentials: ~/.config/bibliotheekmb/credentials (BIB_USER, BIB_PASS).
 """
-import argparse, json, os, sys, tempfile, urllib.parse, urllib.request
-from datetime import datetime, timezone
+import argparse, contextlib, json, os, re, sys, tempfile, urllib.parse, urllib.request
+from datetime import date, datetime, timezone
 
 CRED = os.path.expanduser(os.environ.get("BIB_CREDENTIALS", "~/.config/bibliotheekmb/credentials"))
 BRANCH = os.environ.get("BIB_BRANCH", "5016")  # Loon op Zand
 URL = f"https://middenbrabant.hostedwise.nl/wise-apps/opac/branch/{BRANCH}/my-account/my-holds/physical-materials/STANDARD"
+LIB = "I055"
+SITE = "https://middenbrabant.hostedwise.nl"
+CONF_DIR = os.path.expanduser("~/.config/bibliotheekmb")
+INTERESTS = os.path.join(CONF_DIR, "interests.json")  # {"topics":[{"term","scope"}], "seen":{term:[ids]}}
 STATUS_NL = {"ACTIVE": "In behandeling", "AVAILABLE": "Klaar om af te halen", "IN_TRANSIT": "Onderweg"}
 
 
@@ -21,32 +26,60 @@ def creds():
         sys.exit(f"Missing credentials: put BIB_USER= and BIB_PASS= in {CRED} (chmod 600)")
 
 
-def fetch():
+@contextlib.contextmanager
+def session(login=True):
+    """Yield api(path, method='GET', body=None) -> parsed JSON, plus patron id, using a headless browser.
+    The site's API wants a public `wise_key` header (and a bearer token when logged in); both are
+    taken from the requests the app itself makes."""
     from playwright.sync_api import sync_playwright
-    user, pw = creds()
-    holds = {}
-    def on(r):
-        if "/hold?" in r.url and "reservationType=STANDARD" in r.url and r.status == 200:
-            try: holds["data"] = r.json()
-            except Exception: pass
+    hdr = {}
+    def on_req(r):
+        h = r.headers
+        if "/restapi/" in r.url and "wise_key" in h:
+            hdr["wise_key"] = h["wise_key"]
+            if "authorization" in h: hdr["authorization"] = h["authorization"]
+        m = re.search(r"/restapi/patron/([0-9a-f]{32})/", r.url)
+        if m: hdr["patron"] = m.group(1)
     with sync_playwright() as p:
         b = p.chromium.launch(headless=True)
         try:
-            pg = b.new_page(); pg.on("response", on)
-            pg.goto(URL); pg.get_by_text("Klik hier om direct in te loggen.").click()
-            pg.wait_for_selector("#username", timeout=30000)
-            pg.fill("#username", user); pg.fill("#password", pw)
-            pg.press("#password", "Enter")  # the visible submit button is a decoy overlay
-            for _ in range(60):
-                if "data" in holds: break
-                if pg.query_selector(".ulp-input-error-message, #error-element-password"):
-                    sys.exit("Login failed: wrong username or password")
-                pg.wait_for_timeout(500)
+            pg = b.new_page(); pg.on("request", on_req)
+            pg.goto(f"{SITE}/wise-apps/opac/branch/{BRANCH}/my-account/my-holds/physical-materials/STANDARD")
+            if login:
+                user, pw = creds()
+                pg.get_by_text("Klik hier om direct in te loggen.").click()
+                pg.wait_for_selector("#username", timeout=30000)
+                pg.fill("#username", user); pg.fill("#password", pw)
+                pg.press("#password", "Enter")  # the visible submit button is a decoy overlay
+                for _ in range(60):
+                    if "authorization" in hdr and "patron" in hdr: break
+                    if pg.query_selector(".ulp-input-error-message, #error-element-password"):
+                        sys.exit("Login failed: wrong username or password")
+                    pg.wait_for_timeout(500)
+                else:
+                    sys.exit("Timed out waiting for login")
             else:
-                sys.exit("Timed out waiting for the reservation list")
+                for _ in range(40):
+                    if "wise_key" in hdr: break
+                    pg.wait_for_timeout(500)
+            if "wise_key" not in hdr: sys.exit("Could not get an API key from the site")
+            def api(path, method="GET", body=None):
+                headers = {k: v for k, v in hdr.items() if k != "patron"}
+                headers["accept"] = "application/json"
+                if body is not None: headers["content-type"] = "application/json"
+                r = pg.evaluate("""async ([u, m, h, b]) => {const r = await fetch(u, {method: m, headers: h, body: b});
+                    return [r.status, await r.text()]}""", [path, method, headers, None if body is None else json.dumps(body)])
+                if r[0] >= 400: raise RuntimeError(f"{method} {path.split('?')[0]} -> HTTP {r[0]}: {r[1][:200]}")
+                return json.loads(r[1]) if r[1] else None
+            api.patron = hdr.get("patron")
+            yield api
         finally:
             b.close()
-    return holds["data"]
+
+
+def fetch():
+    with session() as api:
+        return api(f"/restapi/patron/{api.patron}/library/{LIB}/hold?offset=0&limit=100&reservationType=STANDARD")
 
 
 def normalize(raw):
@@ -136,19 +169,184 @@ def write_json(path, d):
     os.chmod(tmp, 0o644); os.replace(tmp, path)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--json", metavar="PATH", help="also write the result as JSON to PATH (atomic); for homelab-bot")
-    ap.add_argument("--quiet", action="store_true", help="no text output (use with --json)")
-    ap.add_argument("--notify", action="store_true", help="compare with the --json file and message Telegram (BOT_TOKEN/CHAT_ID from BIB_BOT_ENV, default /etc/homelab-bot/bot.env) on changes; needs --json")
-    a = ap.parse_args()
+def parse_day(x):
+    try: return date.fromisoformat((x or "")[:10])
+    except ValueError: return None
+
+
+def get_loans(api):
+    out, off = [], 0
+    while True:
+        d = api(f"/restapi/patron/{api.patron}/library/{LIB}/loan?offset={off}")
+        out += d.get("items", [])
+        off = d.get("offset", off) + d.get("limit", 0)
+        if not d.get("limit") or off >= d.get("total", 0): break
+    res = []
+    for i in out:
+        due = parse_day(i.get("dueDate"))
+        res.append({"id": i.get("id"), "title": i.get("title"), "author": i.get("author"), "due": i.get("dueDate"),
+                    "days_left": (due - date.today()).days if due else None,
+                    "can_renew": bool(i.get("canBeRenewed")), "loaned": i.get("loanDate"), "branch": i.get("loanBranchName")})
+    res.sort(key=lambda x: (x["days_left"] is None, x["days_left"]))
+    return res
+
+
+def render_loans(loans):
+    if not loans: return "Je hebt niets thuis."
+    out = [f"Thuis: {len(loans)} item(s)"]
+    for x in loans:
+        dl = x["days_left"]
+        left = "?" if dl is None else ("te laat" if dl < 0 else "vandaag" if dl == 0 else f"nog {dl} dag{'en' if dl != 1 else ''}")
+        if dl is not None and dl < 0: left = f"{-dl} dag(en) te laat"
+        out.append(f"- {x['title']} ({x['author']}): {left} (tot {x['due']}), {'te verlengen' if x['can_renew'] else 'niet te verlengen'}")
+    return "\n".join(out)
+
+
+def cmd_thuis(a):
+    with session() as api: loans = get_loans(api)
+    if a.json: write_json(a.json, {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "items": loans})
+    if not a.quiet: print(render_loans(loans))
+
+
+def cmd_verleng(a):
+    with session() as api:
+        loans = get_loans(api)
+        todo = [x for x in loans if x["can_renew"] and (a.all or (x["days_left"] is not None and x["days_left"] <= a.days))]
+        skipped = [x for x in loans if not x["can_renew"]]
+        if not todo:
+            print(f"Niets te verlengen (verlengt alleen titels die binnen {a.days} dagen verlopen; --all voor alles)." if loans else "Je hebt niets thuis.")
+        elif a.dry_run:
+            print("Zou verlengen:\n" + "\n".join(f"- {x['title']} (tot {x['due']})" for x in todo))
+        else:
+            r = api(f"/restapi/patron/{api.patron}/library/{LIB}/loan/{','.join(str(x['id']) for x in todo)}", "PUT", {})
+            print("Verlengd:")
+            for x in (r or {}).get("patronRenewedItems", []): print(f"- {x.get('title')}: nieuwe inleverdatum {x.get('dueDate')}")
+        for x in skipped: print(f"Niet te verlengen: {x['title']} (tot {x['due']})")
+
+
+PERSPECTIVE = {"vestiging": 359, "alle": 360, "nederland": 361}  # in this branch / all branches / all of NL
+
+
+def search(api, term, scope="subject", limit=10, bereik="alle"):
+    limit = max(1, min(limit, 50))  # API maximum
+    q = f"/restapi/branch/{BRANCH}/perspective/{PERSPECTIVE[bereik]}/titlesummary?returnType=default&term={urllib.parse.quote_plus(term)}&offset=0&searchScope={scope}&filterAvailableTitles=false&limit={limit}&sort={urllib.parse.quote_plus('245 desc')}"  # 245 = acquisition date
+    d = api(q)
+    if not d.get("total") and scope == "subject":  # no such subject heading: fall back to free text
+        d = api(q.replace("searchScope=subject", "searchScope=anything"))
+    items = d.get("items", [])
+    av = {}
+    if items:
+        for t in api(f"/restapi/branch/{BRANCH}/titleavailability/{','.join(i['id'] for i in items)}?clientType=PUBLIC") or []:
+            av[str(t["bibliographicRecordId"])] = t
+    res = []
+    for i in items:
+        t = av.get(i["id"], {})
+        res.append({"id": i["id"], "title": i.get("title"), "author": (i.get("author") or {}).get("description") or "onbekend",
+                    "year": i.get("publicationYear"), "type": (i.get("media") or {}).get("description"),
+                    "available": any(x.get("status") == "AVAILABLE" for x in t.get("availability", [])),
+                    "reservable": bool(t.get("holdAllowed"))})
+    return d.get("total", 0), res
+
+
+def render_books(books):
+    return "\n".join(f"- {b['title']} ({b['author']}, {b['year']}, {b['type']}): {'hier aanwezig' if b['available'] else 'hier niet aanwezig'}  [id {b['id']}]" for b in books)
+
+
+def only_books(res, kind):
+    return res if kind == "alles" else [b for b in res if (b["type"] or "").lower() == kind.lower()]
+
+
+def cmd_zoek(a):
+    with session(login=False) as api:
+        total, res = search(api, a.term, a.scope, a.limit * 3 if a.type != "alles" else a.limit, a.bereik)
+    res = only_books(res, a.type)[:a.limit]
+    print(f"{total} resultaten voor '{a.term}' ({a.scope}); toon {len(res)}, nieuwste aanwinst eerst ({a.bereik}):")
+    print(render_books(res) or "(niets gevonden)")
+
+
+def load_interests():
+    d = load(INTERESTS) or {}
+    d.setdefault("topics", []); d.setdefault("seen", {})
+    return d
+
+
+def save_interests(d):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    write_json(INTERESTS, d)
+
+
+def cmd_interesse(a):
+    d = load_interests()
+    if a.action == "lijst":
+        print("\n".join(f"- {t['term']} ({t['scope']})" for t in d["topics"]) or "Geen interesses. Voeg toe: interesse toevoegen \"AI\"")
+    elif a.action == "verwijder":
+        d["topics"] = [t for t in d["topics"] if t["term"].lower() != a.term.lower()]; d["seen"].pop(a.term, None)
+        save_interests(d); print("Verwijderd.")
+    elif a.action == "toevoegen":
+        if any(t["term"].lower() == a.term.lower() for t in d["topics"]): sys.exit("Staat er al in.")
+        with session(login=False) as api:
+            total, res = search(api, a.term, a.scope, 50, a.bereik)
+        res = only_books(res, a.type)
+        d["topics"].append({"term": a.term, "scope": a.scope, "type": a.type, "bereik": a.bereik}); d["seen"][a.term] = [b["id"] for b in res]
+        save_interests(d)
+        print(f"Interesse '{a.term}' toegevoegd ({total} resultaten, {len(res)} boeken nu als bekend gemarkeerd). Nieuwste nu:")
+        print(render_books(res[:5]))
+    else:  # check
+        if not d["topics"]: sys.exit("Geen interesses. Voeg toe: interesse toevoegen \"AI\"")
+        lines = []
+        with session(login=False) as api:
+            for t in d["topics"]:
+                total, res = search(api, t["term"], t["scope"], 50, t.get("bereik", "alle"))
+                res = only_books(res, t.get("type", "Boek"))
+                seen = set(d["seen"].get(t["term"], []))
+                new = [b for b in res if b["id"] not in seen]
+                if new: lines.append(f"Nieuw voor '{t['term']}':\n" + render_books(new))
+                d["seen"][t["term"]] = sorted(seen | {b["id"] for b in res})
+        save_interests(d)
+        text = "\n".join(lines)
+        if a.notify and text: telegram("Bibliotheek: nieuwe boeken\n" + text)
+        if not a.quiet: print(text or "Niets nieuws voor je interesses.")
+
+
+COMMANDS = ["reserveringen", "thuis", "verleng", "zoek", "interesse"]
+
+
+def cmd_reserveringen(a):
     if a.notify:
-        if not a.json: ap.error("--notify needs --json PATH (the previous state)")
+        if not a.json: sys.exit("--notify needs --json PATH (the previous state)")
         d = notify_run(os.path.expanduser(a.json))
     else:
         d = normalize(fetch())
         if a.json: write_json(a.json, d)
     if not a.quiet: print(render(d))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    def common(p, notify=False):
+        p.add_argument("--json", metavar="PATH", help="also write the result as JSON (atomic), e.g. for homelab-bot")
+        p.add_argument("--quiet", action="store_true", help="no text output")
+        if notify: p.add_argument("--notify", action="store_true", help="compare with the --json file and message Telegram (BOT_TOKEN/CHAT_ID from BIB_BOT_ENV, default /etc/homelab-bot/bot.env) on changes")
+    common(sub.add_parser("reserveringen", help="status of your reservations (default)"), notify=True)
+    common(sub.add_parser("thuis", help="what you have at home: due dates, renewable or not"))
+    v = sub.add_parser("verleng", help="renew loans that are renewable")
+    v.add_argument("--days", type=int, default=3, help="only renew titles due within N days (default 3)")
+    v.add_argument("--all", action="store_true", help="renew every renewable title")
+    v.add_argument("--dry-run", action="store_true")
+    z = sub.add_parser("zoek", help="search the catalogue, newest first")
+    z.add_argument("term"); z.add_argument("--scope", default="subject", choices=["subject", "anything", "title", "author"])
+    z.add_argument("--bereik", default="alle", choices=list(PERSPECTIVE), help="vestiging (Loon op Zand), alle (all branches, default), nederland")
+    z.add_argument("--limit", type=int, default=10); z.add_argument("--type", default="Boek", help="Boek (default), alles, or another media name")
+    i = sub.add_parser("interesse", help="topics you follow; shows new titles since last check")
+    i.add_argument("action", nargs="?", default="check", choices=["check", "toevoegen", "lijst", "verwijder"])
+    i.add_argument("term", nargs="?"); i.add_argument("--scope", default="subject", choices=["subject", "anything", "title", "author"])
+    i.add_argument("--type", default="Boek"); i.add_argument("--bereik", default="alle", choices=list(PERSPECTIVE)); i.add_argument("--notify", action="store_true", help="message Telegram when there are new titles"); i.add_argument("--quiet", action="store_true")
+    argv = sys.argv[1:]
+    if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")): argv = ["reserveringen"] + argv  # backwards compatible
+    a = ap.parse_args(argv)
+    if a.cmd == "interesse" and a.action in ("toevoegen", "verwijder") and not a.term: ap.error(f"interesse {a.action} needs a term")
+    {"reserveringen": cmd_reserveringen, "thuis": cmd_thuis, "verleng": cmd_verleng, "zoek": cmd_zoek, "interesse": cmd_interesse}[a.cmd](a)
 
 
 if __name__ == "__main__":

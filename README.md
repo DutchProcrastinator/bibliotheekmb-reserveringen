@@ -14,14 +14,22 @@ chmod 600 ~/.config/bibliotheekmb/credentials
 ```
 
 ## Usage
-```bash
-.venv/bin/python bin/bibliotheekmb                          # print status
-.venv/bin/python bin/bibliotheekmb --json ~/bib.json        # also write JSON (atomic)
-.venv/bin/python bin/bibliotheekmb --json ~/bib.json --quiet
-```
+Run with `.venv/bin/python bin/bibliotheekmb <command>`. No command = `reserveringen`.
+
+| Command | What it does |
+|---|---|
+| `reserveringen [--json PATH] [--notify] [--quiet]` | Status of your reservations (queue position, ready for pickup). `--json` writes a file for homelab-bot; `--notify` messages Telegram on changes (see below). |
+| `thuis [--json PATH]` | What you have at home, days left, renewable or not. |
+| `verleng [--days N] [--all] [--dry-run]` | Renews renewable loans due within N days (default 3), or all with `--all`. Run it from a timer to renew automatically. |
+| `zoek "<onderwerp>" [--scope subject\|anything\|title\|author] [--bereik vestiging\|alle\|nederland] [--limit N] [--type Boek\|alles]` | Search the catalogue, newest acquisitions first. Default: subject heading (falls back to free text), all branches, books only. Tip: use the full subject, e.g. `"kunstmatige intelligentie"` (`AI` alone matches e.g. Ai Weiwei). |
+| `interesse [check]` | New titles since the last check for the topics you follow. |
+| `interesse toevoegen "<onderwerp>"` / `lijst` / `verwijder "<onderwerp>"` | Manage topics (stored in `~/.config/bibliotheekmb/interests.json`; titles present when you add a topic count as already seen). `interesse --notify` messages Telegram when there is something new. |
+
 Env: `BIB_BRANCH` (default `5016`, Loon op Zand), `BIB_CREDENTIALS` (credentials path).
 
-JSON: `{updated, total, ready, items:[{title, author, status, status_code, ready, queue_position, pickup, placed, number, paused}]}`; ready items sort first.
+Status: `reserveringen`, `zoek` and `interesse` are tested against the live site. `thuis` and `verleng` follow the site's own code (`GET/PUT /restapi/patron/<id>/library/I055/loan`) and were tested with mocked data only, because nothing was on loan at the time: check the first real run (use `verleng --dry-run` first).
+
+Reservations JSON: `{updated, total, ready, items:[{title, author, status, status_code, ready, queue_position, pickup, placed, number, paused}]}`; ready items sort first.
 
 ## Hourly check with Telegram alerts (homelab-bot LXC)
 `--notify` compares the fresh result with the previous `--json` file and sends a Telegram message (token/chat from `/etc/homelab-bot/bot.env`) on: new reservation, ready for pickup, status change, queue position change, reservation gone. First run only sets the baseline. After 3 failed runs in a row it warns once.
