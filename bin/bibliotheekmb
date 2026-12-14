@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Show the status of your reservations on bibliotheekmb.nl (Wise OPAC).
+
+Logs in with a headless browser (Playwright) and reads the hold list the site
+itself loads. Credentials: ~/.config/bibliotheekmb/credentials (BIB_USER, BIB_PASS).
+"""
+import argparse, json, os, sys, tempfile
+from datetime import datetime, timezone
+
+CRED = os.path.expanduser(os.environ.get("BIB_CREDENTIALS", "~/.config/bibliotheekmb/credentials"))
+BRANCH = os.environ.get("BIB_BRANCH", "5016")  # Loon op Zand
+URL = f"https://middenbrabant.hostedwise.nl/wise-apps/opac/branch/{BRANCH}/my-account/my-holds/physical-materials/STANDARD"
+STATUS_NL = {"ACTIVE": "In behandeling", "AVAILABLE": "Klaar om af te halen", "IN_TRANSIT": "Onderweg"}
+
+
+def creds():
+    try:
+        env = dict(l.strip().split("=", 1) for l in open(CRED) if "=" in l and not l.startswith("#"))
+        return env["BIB_USER"], env["BIB_PASS"]
+    except (OSError, KeyError):
+        sys.exit(f"Missing credentials: put BIB_USER= and BIB_PASS= in {CRED} (chmod 600)")
+
+
+def fetch():
+    from playwright.sync_api import sync_playwright
+    user, pw = creds()
+    holds = {}
+    def on(r):
+        if "/hold?" in r.url and "reservationType=STANDARD" in r.url and r.status == 200:
+            try: holds["data"] = r.json()
+            except Exception: pass
+    with sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            pg = b.new_page(); pg.on("response", on)
+            pg.goto(URL); pg.get_by_text("Klik hier om direct in te loggen.").click()
+            pg.wait_for_selector("#username", timeout=30000)
+            pg.fill("#username", user); pg.fill("#password", pw)
+            pg.press("#password", "Enter")  # the visible submit button is a decoy overlay
+            for _ in range(60):
+                if "data" in holds: break
+                if pg.query_selector(".ulp-input-error-message, #error-element-password"):
+                    sys.exit("Login failed: wrong username or password")
+                pg.wait_for_timeout(500)
+            else:
+                sys.exit("Timed out waiting for the reservation list")
+        finally:
+            b.close()
+    return holds["data"]
+
+
+def normalize(raw):
+    items = []
+    for i in raw.get("items", []):
+        st = i.get("holdStatus", "")
+        items.append({
+            "title": i.get("title"), "author": i.get("author"),
+            "status": STATUS_NL.get(st, st), "status_code": st,
+            "ready": bool(i.get("awaitingPickup")) or st == "AVAILABLE",
+            "queue_position": i.get("queuePosition"),
+            "pickup": i.get("pickupLocationName"),
+            "placed": i.get("holdPlacedDate"), "number": i.get("holdNumber"),
+            "paused": bool(i.get("isPaused")),
+        })
+    items.sort(key=lambda x: (not x["ready"], x["queue_position"] if x["queue_position"] is not None else 9999))
+    return {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "total": len(items), "ready": sum(x["ready"] for x in items), "items": items}
+
+
+def render(d):
+    out = [f"Reserveringen: {d['total']} ({d['ready']} klaar om af te halen)"]
+    for x in d["items"]:
+        pos = f", plek {x['queue_position']} in de rij" if x["queue_position"] and not x["ready"] else ""
+        out.append(f"- {x['title']} ({x['author']}): {x['status']}{pos}{' [gepauzeerd]' if x['paused'] else ''}\n  ophalen: {x['pickup']}, gereserveerd {x['placed']}")
+    return "\n".join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--json", metavar="PATH", help="also write the result as JSON to PATH (atomic); for homelab-bot")
+    ap.add_argument("--quiet", action="store_true", help="no text output (use with --json)")
+    a = ap.parse_args()
+    d = normalize(fetch())
+    if a.json:
+        path = os.path.expanduser(a.json)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+        with os.fdopen(fd, "w") as f: json.dump(d, f, indent=2, ensure_ascii=False)
+        os.chmod(tmp, 0o644); os.replace(tmp, path)
+    if not a.quiet: print(render(d))
+
+
+if __name__ == "__main__":
+    main()
