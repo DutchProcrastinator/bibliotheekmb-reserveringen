@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """bibliotheekmb.nl (Wise OPAC) from the command line.
 
-Commands: reserveringen (default), thuis, verleng, zoek, interesse.
+Commands: reserveringen (default), thuis, verleng, zoek, interesse, reserveer, annuleer, pauzeer, ophaalplek,
+boetes, historie, verlanglijst, controle.
 A headless browser (Playwright) logs in and calls the same JSON API the site uses.
 Credentials: ~/.config/bibliotheekmb/credentials (BIB_USER, BIB_PASS).
 """
@@ -92,7 +93,7 @@ def normalize(raw):
             "ready": bool(i.get("awaitingPickup")) or st == "AVAILABLE",
             "queue_position": i.get("queuePosition"),
             "pickup": i.get("pickupLocationName"),
-            "placed": i.get("holdPlacedDate"), "number": i.get("holdNumber"),
+            "placed": i.get("holdPlacedDate"), "number": i.get("holdNumber"), "id": i.get("id"),
             "paused": bool(i.get("isPaused")),
         })
     items.sort(key=lambda x: (not x["ready"], x["queue_position"] if x["queue_position"] is not None else 9999))
@@ -227,6 +228,12 @@ def cmd_verleng(a):
 PERSPECTIVE = {"vestiging": 359, "alle": 360, "nederland": 361}  # in this branch / all branches / all of NL
 
 
+def avail_ring(t):
+    """0 = on the shelf in this branch, 1 = in another branch, None = nowhere (catGroup 0 is the own branch)."""
+    rings = [x.get("catGroup") for x in (t or {}).get("availability", []) if x.get("status") in ("AVAILABLE", "STORAGE", "JUST_RETURNED", "REFERENCE", "NOT_ON_LOAN")]
+    return min(rings) if rings else None
+
+
 def search(api, term, scope="subject", limit=10, bereik="alle", woord=False):
     limit = max(1, min(limit, 50))  # API maximum
     api_scope = "anything" if scope == "genre" else scope  # the site has no genre search: free text, filtered on the genre field below
@@ -249,14 +256,14 @@ def search(api, term, scope="subject", limit=10, bereik="alle", woord=False):
         t = av.get(i["id"], {})
         res.append({"id": i["id"], "title": i.get("title"), "author": (i.get("author") or {}).get("description") or "onbekend",
                     "year": i.get("publicationYear"), "type": (i.get("media") or {}).get("description"),
-                    "available": any(x.get("status") == "AVAILABLE" for x in t.get("availability", [])),
+                    "available": avail_ring(t) == 0, "elsewhere": avail_ring(t) == 1,
                     "reservable": bool(t.get("holdAllowed")),
                     "genre": ", ".join(g.get("description", "") for g in i.get("genre", []))})
     return d.get("total", 0), res
 
 
 def render_books(books):
-    return "\n".join(f"- {b['title']} ({b['author']}, {b['year']}, {b['genre'] + ', ' if b.get('genre') else ''}{b['type']}): {'hier aanwezig' if b['available'] else 'hier niet aanwezig'}  [id {b['id']}]" for b in books)
+    return "\n".join(f"- {b['title']} ({b['author']}, {b['year']}, {b['genre'] + ', ' if b.get('genre') else ''}{b['type']}): {'hier aanwezig' if b['available'] else 'elders aanwezig' if b.get('elsewhere') else 'niet aanwezig'}  [id {b['id']}]" for b in books)
 
 
 def only_books(res, kind):
@@ -315,7 +322,195 @@ def cmd_interesse(a):
         if not a.quiet: print(text or "Niets nieuws voor je interesses.")
 
 
-COMMANDS = ["reserveringen", "thuis", "verleng", "zoek", "interesse"]
+STATE = os.path.join(CONF_DIR, "state.json")  # {"alerted":[keys], "wish_avail":[ids]}
+
+
+def hold_items(api):
+    return api(f"/restapi/patron/{api.patron}/library/{LIB}/hold?offset=0&limit=100&reservationType=STANDARD").get("items", [])
+
+
+def find_hold(api, q):
+    """One hold by id, holdNumber or (unique) part of the title."""
+    items, ql = hold_items(api), str(q).lower()
+    m = [h for h in items if ql in (str(h.get("id")), str(h.get("holdNumber")))] or [h for h in items if ql in (h.get("title") or "").lower()]
+    if not m: sys.exit(f"Geen reservering gevonden voor '{q}'. Zie: reserveringen")
+    if len(m) > 1: sys.exit(f"'{q}' is niet uniek:\n" + "\n".join(f"- {h['title']} (id {h['id']})" for h in m))
+    return m[0]
+
+
+def branch_id(api, name):
+    """Pickup branch given as number or (part of the) name; default BRANCH."""
+    if not name: return BRANCH
+    br = api(f"/restapi/patron/{api.patron}/homebranches")
+    if name in br: return name
+    m = [k for k, v in br.items() if name.lower() in v.lower()]
+    if len(m) != 1: sys.exit(f"Onbekende of dubbelzinnige vestiging '{name}'. Kies uit: " + ", ".join(sorted(br.values())))
+    return m[0]
+
+
+def place_hold(api, tid, branch, dry=False):
+    """Reserve a title the way the site does: ask holdoption, then POST the answer back as the hold."""
+    o = api(f"/restapi/patron/{api.patron}/holdoption", "PUT", {"id": "", "pickupBranchId": branch,
+            "titleHoldOptions": [{"bibliographicRecordId": int(tid), "issueId": ""}], "holdType": "ALL"})
+    t = (o.get("titleHoldOptions") or [{}])[0]
+    if not t.get("holdAllowed"): return False, f"niet te reserveren ({t.get('holdError') or 'holdAllowed=false'})"
+    if dry: return True, f"zou reserveren, ophalen in {o.get('pickupBranchDescription')}, plek {t.get('queuePosition')}"
+    keys = ("bibliographicRecordId", "issueId", "holdAllowed", "fastDeliveryAllowed", "reservationCostDetails", "queuePosition", "holdError", "illAllowed", "requestNote", "id", "pickupBranchId")
+    body = {"groupHoldId": o.get("groupHoldId"), "pickupBranchId": o["pickupBranchId"], "requestStartDate": "", "requestDueDate": "",
+            "holds": [{k: t[k] for k in keys if t.get(k) is not None}], "holdType": o.get("holdType", "ALL"),
+            "reservationCostDetails": o.get("reservationCostDetails"), "pauseBeginDate": "", "pauseEndDate": "", "holdOptionsBranchId": branch}
+    r = api(f"/restapi/patron/{api.patron}/hold", "POST", {k: v for k, v in body.items() if v is not None})
+    errs = [h.get("holdError") for h in (r or {}).get("holds", []) if h.get("holdError")]
+    if errs: return False, f"mislukt: {errs[0]}"
+    return True, f"gereserveerd, ophalen in {o.get('pickupBranchDescription')}"
+
+
+def cmd_reserveer(a):
+    with session() as api:
+        br = branch_id(api, a.ophalen)
+        for tid in a.ids:
+            ok, msg = place_hold(api, tid, br, a.dry_run)
+            print(f"{'OK' if ok else 'FOUT'} {tid}: {msg}")
+
+
+def cmd_annuleer(a):
+    with session() as api:
+        h = find_hold(api, a.reservering)
+        if not h.get("cancelAllowed"): sys.exit(f"Annuleren niet toegestaan voor '{h['title']}' (al onderweg of klaar?).")
+        if a.dry_run: return print(f"Zou annuleren: {h['title']} (id {h['id']})")
+        api(f"/restapi/patron/{api.patron}/library/{LIB}/hold/{h['id']}", "DELETE")
+        print(f"Geannuleerd: {h['title']}")
+
+
+def edit_hold(api, h, branch=None, pause_from=None, pause_to=None):
+    if not h.get("updateAllowed"): sys.exit(f"Wijzigen niet toegestaan voor '{h['title']}'.")
+    br = branch or h["pickupLocationBranchId"]
+    prep = api(f"/restapi/patron/{api.patron}/library/{LIB}/hold/{h['id']}/prepareUpdate/branch/{br}")
+    body = {"holdId": h["id"], "bibliographicRecordId": h["bibliographicRecordId"], "issueId": "", "pickupLocationBranchId": br,
+            "holdParameters": prep.get("holdParameters", "")}
+    if pause_from is not None: body["pauseBeginDate"] = pause_from
+    if pause_to is not None: body["pauseEndDate"] = pause_to
+    return api(f"/restapi/patron/{api.patron}/library/{LIB}/hold/{h['id']}", "PUT", body)
+
+
+def cmd_pauzeer(a):
+    with session() as api:
+        h = find_hold(api, a.reservering)
+        if a.hervat: edit_hold(api, h, pause_from="", pause_to=""); print(f"Hervat: {h['title']}")
+        else:
+            edit_hold(api, h, pause_from=a.vanaf or date.today().isoformat(), pause_to=a.tot)
+            if not find_hold(api, h["id"]).get("isPaused"):  # Bibliotheek Midden-Brabant ignores pause dates (checked 2026-12-14)
+                sys.exit(f"De bibliotheek heeft '{h['title']}' niet gepauzeerd: pauzeren lijkt voor deze bibliotheek uitgeschakeld.")
+            print(f"Gepauzeerd tot {a.tot}: {h['title']}")
+
+
+def cmd_ophaalplek(a):
+    with session() as api:
+        h = find_hold(api, a.reservering)
+        br = branch_id(api, a.vestiging)
+        edit_hold(api, h, branch=br)
+        print(f"Ophalen van '{h['title']}' nu in vestiging {br}.")
+
+
+def patron_activity(api):
+    return api(f"/restapi/patron/{api.patron}/library/{LIB}/branch/{BRANCH}/patronactivity")
+
+
+def current_subscription(api):
+    subs = [x for x in api(f"/restapi/patron/{api.patron}/subscription").get("items", []) if x.get("status") == "ACTIVE"]
+    return max(subs, key=lambda x: x.get("endDate") or "") if subs else None
+
+
+def euro(cents): return f"€{(cents or 0) / 100:.2f}".replace(".", ",")
+
+
+def cmd_boetes(a):
+    with session() as api:
+        act = patron_activity(api)
+        blocks = api(f"/restapi/patron/{api.patron}/library/{LIB}/block").get("items", [])
+        sub = current_subscription(api)
+    print(f"Openstaand: {euro(act.get('amountDue'))} (boetes totaal {euro(act.get('finesTotal'))}, limiet {euro(act.get('maximumAllowed'))})")
+    print(f"Te laat: {act.get('loansOverdue', 0)} van {act.get('loans', 0)} uitleningen; reserveringen: {act.get('holds', 0)} ({act.get('holdsAvailable', 0)} klaar)")
+    for b in blocks: print(f"Blokkade: {b}")
+    if sub: print(f"Abonnement '{sub['description']}' loopt tot {sub['endDate']} ({(parse_day(sub['endDate']) - date.today()).days} dagen)")
+
+
+def cmd_historie(a):
+    with session() as api:
+        items, off = [], 0
+        while True:
+            d = api(f"/restapi/patron/{api.patron}/library/{LIB}/loanhistory?sortBy=TITLE&offset={off}&limit=100")
+            items += d.get("items", []); off += 100
+            if off >= d.get("total", 0): break
+    if a.zoek: items = [i for i in items if a.zoek.lower() in f"{i.get('title')} {i.get('author')}".lower()]
+    items.sort(key=lambda i: i.get("loanDate") or "", reverse=True)
+    print(f"{len(items)} eerder geleend" + (f" (filter '{a.zoek}')" if a.zoek else "") + ":")
+    for i in items[:a.limit]: print(f"- {i.get('loanDate')}  {i.get('title')} ({i.get('author')})  [id {i.get('bibliographicRecordId')}]")
+
+
+def wishlist(api):
+    out, off = [], 0
+    while True:
+        d = api(f"/restapi/patron/{api.patron}/wish?limit=100&offset={off}")
+        out += d.get("items", []); off += 100
+        if off >= d.get("total", 0): break
+    return out
+
+
+def available_ids(api, ids):
+    got = set()
+    for k in range(0, len(ids), 25):
+        for t in api(f"/restapi/branch/{BRANCH}/titleavailability/{','.join(ids[k:k + 25])}?clientType=PUBLIC") or []:
+            if avail_ring(t) == 0: got.add(str(t["bibliographicRecordId"]))
+    return got
+
+
+def cmd_verlanglijst(a):
+    with session() as api:
+        if a.action in ("toevoegen", "verwijder"):
+            for tid in a.ids: api(f"/restapi/patron/{api.patron}/wish/{tid}", "POST" if a.action == "toevoegen" else "DELETE"); print(f"{'Toegevoegd' if a.action == 'toevoegen' else 'Verwijderd'}: {tid}")
+            return
+        items = wishlist(api)
+        here = available_ids(api, [str(i["id"]) for i in items])
+    if a.action == "beschikbaar": items = [i for i in items if str(i["id"]) in here]
+    print(f"Verlanglijst: {len(items)}" + (" (nu aanwezig in de vestiging)" if a.action == "beschikbaar" else f", waarvan {len(here)} nu aanwezig in de vestiging"))
+    for i in items[:a.limit]: print(f"- {i.get('title')} ({i.get('author')}, {i.get('pubYear')}){'  ✓ aanwezig' if str(i['id']) in here else ''}  [id {i['id']}]")
+
+
+def load_state():
+    d = load(STATE) or {}
+    d.setdefault("alerted", [])
+    return d
+
+
+def cmd_controle(a):
+    """Everything worth a message in one pass: unrenewable loans due soon, fines, membership expiry, wishlist titles that became available."""
+    msgs = {}  # key -> text
+    st = load_state()
+    with session() as api:
+        for x in get_loans(api):
+            if x["days_left"] is not None and x["days_left"] <= a.days and not x["can_renew"]:
+                msgs[f"loan:{x['id']}:{x['due']}"] = f"⏰ Niet te verlengen, inleveren vóór {x['due']}: {x['title']}"
+        act = patron_activity(api)
+        if act.get("amountDue"): msgs[f"fine:{act['amountDue']}"] = f"\U0001F4B6 Openstaand bij de bibliotheek: {euro(act['amountDue'])}"
+        sub = current_subscription(api)
+        if sub and sub.get("endDate") and (parse_day(sub["endDate"]) - date.today()).days <= a.pas_dagen:
+            msgs[f"sub:{sub['endDate']}"] = f"\U0001F4B3 Abonnement '{sub['description']}' loopt af op {sub['endDate']}"
+        items = wishlist(api)
+        here = available_ids(api, [str(i["id"]) for i in items])
+    titles = {str(i["id"]): i for i in items}
+    first = "wish_avail" not in st
+    for tid in sorted(here - set(st.get("wish_avail", []))):
+        if not first: msgs[f"wish:{tid}"] = f"\U0001F4DA Verlanglijst nu aanwezig in de vestiging: {titles[tid].get('title')} ({titles[tid].get('author')}) [id {tid}]"
+    new = {k: v for k, v in msgs.items() if k not in st["alerted"]}
+    if a.notify and new: telegram("Bibliotheek:\n" + "\n".join(new.values()))
+    if not a.quiet: print("\n".join(msgs.values()) or "Niets bijzonders.")
+    st["alerted"] = sorted(set(st["alerted"]) & set(msgs) | set(new)) if a.notify else st["alerted"]
+    if a.notify or first: st["wish_avail"] = sorted(here)
+    os.makedirs(CONF_DIR, exist_ok=True); write_json(STATE, st)
+
+
+COMMANDS = ["reserveringen", "thuis", "verleng", "zoek", "interesse", "reserveer", "annuleer", "pauzeer", "ophaalplek", "boetes", "historie", "verlanglijst", "controle"]
 
 
 def cmd_reserveringen(a):
@@ -350,11 +545,31 @@ def main():
     i.add_argument("action", nargs="?", default="check", choices=["check", "toevoegen", "lijst", "verwijder"])
     i.add_argument("term", nargs="?"); i.add_argument("--scope", default="subject", choices=["subject", "anything", "title", "author", "genre"])
     i.add_argument("--type", default="Boek"); i.add_argument("--bereik", default="alle", choices=list(PERSPECTIVE)); i.add_argument("--woord", action="store_true"); i.add_argument("--notify", action="store_true", help="message Telegram when there are new titles"); i.add_argument("--quiet", action="store_true")
+    r = sub.add_parser("reserveer", help="reserve titles by id (see the [id ...] in zoek/verlanglijst)")
+    r.add_argument("ids", nargs="+"); r.add_argument("--ophalen", metavar="VESTIGING", help="pickup branch, name or number (default: BIB_BRANCH)"); r.add_argument("--dry-run", action="store_true")
+    c = sub.add_parser("annuleer", help="cancel a reservation (id, number or part of the title)")
+    c.add_argument("reservering"); c.add_argument("--dry-run", action="store_true")
+    pz = sub.add_parser("pauzeer", help="pause a reservation until a date, or resume it")
+    pz.add_argument("reservering"); pz.add_argument("--tot", metavar="YYYY-MM-DD"); pz.add_argument("--vanaf", metavar="YYYY-MM-DD"); pz.add_argument("--hervat", action="store_true")
+    o = sub.add_parser("ophaalplek", help="change the pickup branch of a reservation")
+    o.add_argument("reservering"); o.add_argument("vestiging")
+    sub.add_parser("boetes", help="fines, limit, overdue count and membership end date")
+    h = sub.add_parser("historie", help="loan history (title/author filter optional)")
+    h.add_argument("zoek", nargs="?"); h.add_argument("--limit", type=int, default=20)
+    w = sub.add_parser("verlanglijst", help="your wishlist and which titles are on the shelf")
+    w.add_argument("action", nargs="?", default="lijst", choices=["lijst", "beschikbaar", "toevoegen", "verwijder"]); w.add_argument("ids", nargs="*"); w.add_argument("--limit", type=int, default=30)
+    k = sub.add_parser("controle", help="alerts: unrenewable loans due soon, fines, membership expiry, wishlist titles that became available")
+    k.add_argument("--days", type=int, default=3, help="warn about unrenewable loans due within N days (default 3)"); k.add_argument("--pas-dagen", type=int, default=30, help="warn N days before the membership ends (default 30)")
+    k.add_argument("--notify", action="store_true", help="message Telegram, once per new alert"); k.add_argument("--quiet", action="store_true")
     argv = sys.argv[1:]
     if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")): argv = ["reserveringen"] + argv  # backwards compatible
     a = ap.parse_args(argv)
+    if a.cmd == "pauzeer" and not (a.hervat or a.tot): ap.error("pauzeer needs --tot YYYY-MM-DD (or --hervat)")
+    if a.cmd == "verlanglijst" and a.action in ("toevoegen", "verwijder") and not a.ids: ap.error(f"verlanglijst {a.action} needs one or more ids")
     if a.cmd == "interesse" and a.action in ("toevoegen", "verwijder") and not a.term: ap.error(f"interesse {a.action} needs a term")
-    {"reserveringen": cmd_reserveringen, "thuis": cmd_thuis, "verleng": cmd_verleng, "zoek": cmd_zoek, "interesse": cmd_interesse}[a.cmd](a)
+    {"reserveringen": cmd_reserveringen, "thuis": cmd_thuis, "verleng": cmd_verleng, "zoek": cmd_zoek, "interesse": cmd_interesse,
+     "reserveer": cmd_reserveer, "annuleer": cmd_annuleer, "pauzeer": cmd_pauzeer, "ophaalplek": cmd_ophaalplek, "boetes": cmd_boetes,
+     "historie": cmd_historie, "verlanglijst": cmd_verlanglijst, "controle": cmd_controle}[a.cmd](a)
 
 
 if __name__ == "__main__":

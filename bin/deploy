@@ -12,4 +12,4 @@ ssh "$host" 'set -e; cd /opt/bibliotheekmb
 export PLAYWRIGHT_BROWSERS_PATH=/opt/bibliotheekmb/browsers
 [ -d browsers ] || .venv/bin/playwright install --with-deps chromium
 cp systemd/bibliotheekmb* /etc/systemd/system/; systemctl daemon-reload
-[ -f /etc/bibliotheekmb/credentials ] && systemctl enable --now bibliotheekmb.timer bibliotheekmb-interesse.timer || echo "no credentials yet: timer not enabled"'
+[ -f /etc/bibliotheekmb/credentials ] && systemctl enable --now bibliotheekmb.timer bibliotheekmb-interesse.timer bibliotheekmb-controle.timer || echo "no credentials yet: timer not enabled"'
