@@ -14,3 +14,4 @@ Commands for reservations, loans, wishlist and alerts are complete and deployed.
 
 ## Recently Completed
 - [2026-12-14] Added reserveer, annuleer, ophaalplek, pauzeer, boetes, historie, verlanglijst, controle; fixed local-availability in zoek; deployed `bibliotheekmb-controle.timer`.
+- [2026-12-18] `find_hold` (annuleer/pauzeer/ophaalplek): matches the listed `title (author)`, NFC-normalized (API returns decomposed accents), curly quotes = straight.
