@@ -6,7 +6,7 @@ boetes, historie, verlanglijst, controle.
 A headless browser (Playwright) logs in and calls the same JSON API the site uses.
 Credentials: ~/.config/bibliotheekmb/credentials (BIB_USER, BIB_PASS).
 """
-import argparse, contextlib, json, os, re, sys, tempfile, urllib.parse, urllib.request
+import argparse, contextlib, json, os, re, sys, tempfile, unicodedata, urllib.parse, urllib.request
 from datetime import date, datetime, timezone
 
 CRED = os.path.expanduser(os.environ.get("BIB_CREDENTIALS", "~/.config/bibliotheekmb/credentials"))
@@ -331,8 +331,10 @@ def hold_items(api):
 
 def find_hold(api, q):
     """One hold by id, holdNumber or (unique) part of the title."""
-    items, ql = hold_items(api), str(q).lower()
-    m = [h for h in items if ql in (str(h.get("id")), str(h.get("holdNumber")))] or [h for h in items if ql in (h.get("title") or "").lower()]
+    def norm(t): return " ".join(unicodedata.normalize("NFC", t).lower().replace("\u2019", "'").replace("\u2018", "'").split())
+    def label(h): return norm(f"{h.get('title') or ''} ({h.get('author')})" if h.get("author") else h.get("title") or "")
+    items, ql = hold_items(api), norm(str(q))
+    m = [h for h in items if ql in (str(h.get("id")), str(h.get("holdNumber")))] or [h for h in items if ql in label(h)]
     if not m: sys.exit(f"Geen reservering gevonden voor '{q}'. Zie: reserveringen")
     if len(m) > 1: sys.exit(f"'{q}' is niet uniek:\n" + "\n".join(f"- {h['title']} (id {h['id']})" for h in m))
     return m[0]
